@@ -7,6 +7,7 @@ Playback uses st.fragment(run_every=0.5) instead of a st.rerun loop.
 import os
 import sys
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -242,6 +243,7 @@ ss.setdefault("model", _env_or_secret("DEEPSEEK_MODEL", "deepseek-chat"))
 ss.setdefault("use_openjiuwen", False)
 ss.setdefault("agent_result", None)
 ss.setdefault("agent_future", None)
+ss.setdefault("agent_last", 0.0)
 ss["idx"] = max(0, min(int(ss["idx"]), n - 1))
 
 
@@ -537,19 +539,40 @@ def live():
                     "evidence": {},
                 }
             ss["agent_future"] = None
+            ss["agent_last"] = time.time()
         pending = ss.get("agent_future") is not None
+        cooldown_left = max(0.0, 5.0 - (time.time() - float(ss.get("agent_last", 0.0))))
         if st.button("诊断中…" if pending else "运行 Agent 诊断",
-                     width="stretch", disabled=pending):
+                     width="stretch", disabled=pending or cooldown_left > 0):
             q = "分析当前事件 %s，给出根因和处置建议。" % row["event_id"]
             ss["agent_result"] = None
-            ss["agent_future"] = _agent_pool().submit(
-                agent_bridge.diagnose,
-                api_key=ss["api_key"], base_url=ss["base_url"], model=ss["model"],
-                event_id=row["event_id"], query=q,
-                use_openjiuwen=bool(ss["use_openjiuwen"]),
-                run_id=row["run_id"], time=str(row["time"]),
-                fault_type=str(row["fault_type"]),
-            )
+            try:
+                ss["agent_future"] = _agent_pool().submit(
+                    agent_bridge.diagnose,
+                    api_key=ss["api_key"], base_url=ss["base_url"], model=ss["model"],
+                    event_id=row["event_id"], query=q,
+                    use_openjiuwen=bool(ss["use_openjiuwen"]),
+                    run_id=row["run_id"], time=str(row["time"]),
+                    fault_type=str(row["fault_type"]),
+                )
+            except Exception as exc:
+                try:
+                    _agent_pool.clear()
+                    ss["agent_future"] = _agent_pool().submit(
+                        agent_bridge.diagnose,
+                        api_key=ss["api_key"], base_url=ss["base_url"], model=ss["model"],
+                        event_id=row["event_id"], query=q,
+                        use_openjiuwen=bool(ss["use_openjiuwen"]),
+                        run_id=row["run_id"], time=str(row["time"]),
+                        fault_type=str(row["fault_type"]),
+                    )
+                except Exception as exc2:
+                    ss["agent_result"] = {
+                        "mode": "error",
+                        "answer": {"conclusion": "Agent 启动失败：%s" % exc2},
+                        "evidence": {},
+                    }
+                    ss["agent_last"] = time.time()
         r = ss["agent_result"]
         if r:
             old_eid = (r.get("evidence") or {}).get("event_id")
