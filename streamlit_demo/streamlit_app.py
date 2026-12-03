@@ -45,6 +45,7 @@ FEATURES = [
     "p_h2", "recycle_h2s", "fuel_valve", "sulfur_analyzer",
 ]
 FAULT_TEMPLATES = APP / "data" / "fault_templates.json"
+ROOTCAUSE_DETAILS = APP / "data" / "rootcause_details.json"
 
 
 @st.cache_data
@@ -71,6 +72,41 @@ def fault_scores(row):
     order = np.argsort(-probs)
     return [{"fault": names[i], "label": FAULT_CN.get(names[i], names[i]),
              "score": float(probs[i])} for i in order]
+
+
+@st.cache_data
+def load_rootcause_details():
+    with open(ROOTCAUSE_DETAILS, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def light_evidence(row):
+    """Cloud-safe evidence: current page values + precomputed SHAP, no 256-coalition recompute."""
+    scores = fault_scores(row)
+    event_id = str(row["event_id"])
+    detail = load_rootcause_details().get(event_id, {})
+    top = scores[0] if scores else {"fault": "unknown", "score": 0.0}
+    return {
+        "event_id": event_id,
+        "run_id": str(row["run_id"]),
+        "time": str(row["time"]),
+        "fault_type": str(row["fault_type"]),
+        "current": {f: float(row[f]) for f in FEATURES},
+        "pred": [float(row["pred_%d" % i]) for i in range(1, 6)],
+        "monitor": {
+            "T2": float(row["t2_norm"]),
+            "SPE": float(row["spe_norm"]),
+            "CI": float(row["ci_norm"]),
+        },
+        "fault_monitor": {"top1": top["fault"]},
+        "shap": detail.get("shap", [])[:8],
+        "local_rule": {
+            "top1": top["fault"],
+            "confidence": top["score"],
+            "actions": [],
+            "refuse": False,
+        },
+    }
 
 st.set_page_config(
     page_title="加氢哨兵 · H2 SENTINEL",
@@ -546,25 +582,22 @@ def live():
                      width="stretch", disabled=pending or cooldown_left > 0):
             q = "分析当前事件 %s，给出根因和处置建议。" % row["event_id"]
             ss["agent_result"] = None
+            ev = light_evidence(row)
             try:
                 ss["agent_future"] = _agent_pool().submit(
-                    agent_bridge.diagnose,
+                    deepseek_agent.diagnose_with_evidence,
+                    ev,
                     api_key=ss["api_key"], base_url=ss["base_url"], model=ss["model"],
-                    event_id=row["event_id"], query=q,
-                    use_openjiuwen=bool(ss["use_openjiuwen"]),
-                    run_id=row["run_id"], time=str(row["time"]),
-                    fault_type=str(row["fault_type"]),
+                    query=q,
                 )
             except Exception as exc:
                 try:
                     _agent_pool.clear()
                     ss["agent_future"] = _agent_pool().submit(
-                        agent_bridge.diagnose,
+                        deepseek_agent.diagnose_with_evidence,
+                        ev,
                         api_key=ss["api_key"], base_url=ss["base_url"], model=ss["model"],
-                        event_id=row["event_id"], query=q,
-                        use_openjiuwen=bool(ss["use_openjiuwen"]),
-                        run_id=row["run_id"], time=str(row["time"]),
-                        fault_type=str(row["fault_type"]),
+                        query=q,
                     )
                 except Exception as exc2:
                     ss["agent_result"] = {
@@ -575,6 +608,8 @@ def live():
                     ss["agent_last"] = time.time()
         r = ss["agent_result"]
         if r:
+            if r.get("api_error"):
+                st.error("DeepSeek API 连接失败：%s。已显示本地规则结果。" % r["api_error"])
             old_eid = (r.get("evidence") or {}).get("event_id")
             if old_eid and old_eid != row["event_id"]:
                 st.warning("当前显示的是事件 %s 的结果；请点“运行 Agent 诊断”重新分析 %s。" % (
