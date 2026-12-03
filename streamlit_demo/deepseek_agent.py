@@ -141,14 +141,44 @@ def diagnose_with_evidence(ev, api_key="", base_url="https://api.deepseek.com/v1
             "evidence": ev,
         }
     user = "当前事件证据包：\n%s\n\n问题：%s" % (json.dumps(ev, ensure_ascii=False), query)
-    data = _post(base_url.rstrip("/") + "/chat/completions", {
-        "model": model,
-        "messages": [{"role": "system", "content": SYSTEM},
-                     {"role": "user", "content": user}],
-        "temperature": 0.2,
-        "max_tokens": 700,
-        "response_format": {"type": "json_object"},
-    }, api_key)
+    try:
+        data = _post(base_url.rstrip("/") + "/chat/completions", {
+            "model": model,
+            "messages": [{"role": "system", "content": SYSTEM},
+                         {"role": "user", "content": user}],
+            "temperature": 0.2,
+            "max_tokens": 700,
+            "response_format": {"type": "json_object"},
+        }, api_key, timeout=20)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "ignore")[:200]
+        msg = "DeepSeek API HTTP %s：%s" % (exc.code, detail)
+        return {
+            "mode": "api_error",
+            "api_error": msg,
+            "answer": {
+                "conclusion": "DeepSeek API 连接失败，已切换本地规则：%s" % msg,
+                "root_cause": local.get("top1", "unknown"),
+                "confidence": local.get("confidence", 0.0),
+                "actions": local.get("actions", []),
+                "refuse": False,
+            },
+            "evidence": ev,
+        }
+    except Exception as exc:
+        msg = "DeepSeek API 连接失败：%s" % exc
+        return {
+            "mode": "api_error",
+            "api_error": msg,
+            "answer": {
+                "conclusion": "DeepSeek API 连接失败，已切换本地规则：%s" % msg,
+                "root_cause": local.get("top1", "unknown"),
+                "confidence": local.get("confidence", 0.0),
+                "actions": local.get("actions", []),
+                "refuse": False,
+            },
+            "evidence": ev,
+        }
     content = data["choices"][0]["message"]["content"]
     parsed = _extract_json(content) or {"conclusion": content, "root_cause": local.get("top1"),
                                         "confidence": local.get("confidence", 0.0),
